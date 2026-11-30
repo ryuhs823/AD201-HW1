@@ -4,16 +4,19 @@
 # torch: the deep-learning framework the model runs on.
 # transformers: Hugging Face library that gives us the model + tokenizer.
 import asyncio
+import atexit
+import concurrent.futures
+import copy
 import json
 import re
 import sys
+import threading
 import warnings
+from functools import cache
 from pathlib import Path
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
-from rdkit import Chem
-from rdkit.Chem import Descriptors, Crippen, Lipinski, QED, rdMolDescriptors
+from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
 
 # Silence harmless PyTorch/Transformers tensor-copy warning on MPS/CPU
 warnings.filterwarnings("ignore", message="To copy construct from a tensor.*")
@@ -44,8 +47,7 @@ DEVICE = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is
 # The system prompt is sent to the model before every user question. Use it
 # to set tone, role, constraints, output format, etc.
 
-# TODO 1: Write a system prompt here giving instructions to the
-# AI model on how to handle the user's input.
+# SYSTEM_PROMPT
 SYSTEM_PROMPT = """You are a strict JSON parser for a chemical SMILES Q&A agent.
 Return ONLY a single valid JSON object. Do NOT output markdown fences, explanations, or chemical answers.
 
@@ -219,6 +221,22 @@ SUPPORTED_TASKS_DESCRIPTION = (
     "and conversational follow-ups."
 )
 
+# Same list as above, one task per line (used in the unsupported-request message)
+SUPPORTED_TASKS_LINES = "\n".join([
+    "  1) Molecular Weight",
+    "  2) Lipophilicity / Hydrophobicity (logP)",
+    "  3) Topological Polar Surface Area (TPSA)",
+    "  4) Number of hydrogen bond donors",
+    "  5) Number of hydrogen bond acceptors",
+    "  6) Number of rotatable bonds",
+    "  7) Number of rings",
+    "  8) Number of aromatic rings",
+    "  9) Heavy atom count",
+    "  10) Fraction of sp3 carbons (Fsp3)",
+    "  11) Lipinski's Rule of 5 / Drug-Likeness (with Veber's rules and QED)",
+    "  plus conversational follow-ups.",
+])
+
 # Explicit cues required before reusing a previous SMILES from memory
 MEMORY_REF_PATTERN = re.compile(
     r"\b("
@@ -252,6 +270,7 @@ class ConversationMemory:
         return f"Previous SMILES: {self.last_smiles}; Previous tasks: {self.last_tasks}"
 
 
+@cache
 def extract_json_object(raw_text: str) -> dict | None:
     """Robustly parse a JSON object from LLM output, stripping fences or stray text."""
     cleaned = raw_text.strip()
@@ -297,13 +316,78 @@ def clean_smiles_candidate(smiles: str) -> str:
     return s.strip(" \t\r\n?!,;:\"'`")
 
 
-async def _run_mcp_tool_batch(resolved_calls: list[tuple[str, str]]):
-    """Launch the local RDKit MCP server over stdio and execute all calls for this turn."""
-    server_script = Path(__file__).resolve().parent / "rdkit_mcp_server.py"
-    server_params = StdioServerParameters(
-        command=sys.executable,
-        args=[str(server_script)],
-    )
+class RDKitMCPClient:
+    """Keeps ONE RDKit MCP server process + session alive for the whole chat session.
+
+    The MCP client API is async but the chat loop is synchronous, so the session
+    lives on a background event-loop thread and each tool call is submitted to it.
+    The server starts once (at script startup) instead of once per prompt, so its
+    @cache'd helpers also stay warm across turns.
+    """
+
+    def __init__(self, server_script: Path, startup_timeout: float = 60.0):
+        self._closed = False
+        self._session = None
+        self._stop_event = None
+        self._server_params = StdioServerParameters(
+            command=sys.executable,
+            args=[str(server_script)],
+        )
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(
+            target=self._loop.run_forever, name="rdkit-mcp-client", daemon=True
+        )
+        self._thread.start()
+        self._ready: concurrent.futures.Future = concurrent.futures.Future()
+        self._serve_future = asyncio.run_coroutine_threadsafe(self._serve(), self._loop)
+        # Block until the server is initialized (re-raises if it failed to start)
+        self._ready.result(timeout=startup_timeout)
+
+    async def _serve(self):
+        # The stdio_client / ClientSession context managers must be entered and
+        # exited in the same task, so this task holds them open until close().
+        try:
+            async with stdio_client(self._server_params) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    self._session = session
+                    self._stop_event = asyncio.Event()
+                    self._ready.set_result(True)
+                    await self._stop_event.wait()
+        except BaseException as exc:
+            if not self._ready.done():
+                self._ready.set_exception(exc)
+            raise
+        finally:
+            self._session = None
+
+    def call_tool(self, tool_name: str, arguments: dict, timeout: float = 60.0):
+        if self._session is None:
+            raise RuntimeError("RDKit MCP server is not running.")
+        future = asyncio.run_coroutine_threadsafe(
+            self._session.call_tool(tool_name, arguments=arguments), self._loop
+        )
+        return future.result(timeout=timeout)
+
+    def close(self):
+        """Shut down the session and server process (safe to call more than once)."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._stop_event is not None:
+            self._loop.call_soon_threadsafe(self._stop_event.set)
+            try:
+                self._serve_future.result(timeout=10)
+            except Exception:
+                pass
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(timeout=5)
+
+
+def execute_mcp_tool_calls(resolved_calls: list[tuple[str, str]]):
+    """Run this turn's RDKit tool calls on the persistent MCP server session."""
+    if not resolved_calls:
+        return [], [], [], []
 
     computed_results = []
     invalid_smiles = []
@@ -311,45 +395,34 @@ async def _run_mcp_tool_batch(resolved_calls: list[tuple[str, str]]):
     turn_valid_smiles = []
     turn_valid_tasks = []
 
-    async with stdio_client(server_params) as (read_stream, write_stream):
-        async with ClientSession(read_stream, write_stream) as session:
-            await session.initialize()
+    for smi, task in resolved_calls:
+        if smi in invalid_smiles_set:
+            continue
 
-            for smi, task in resolved_calls:
-                if smi in invalid_smiles_set:
-                    continue
+        tool_name = TASK_TO_MCP_TOOL[task]
+        result = mcp_client.call_tool(tool_name, arguments={"smiles": smi})
 
-                tool_name = TASK_TO_MCP_TOOL[task]
-                result = await session.call_tool(tool_name, arguments={"smiles": smi})
+        text_parts = []
+        for block in getattr(result, "content", []):
+            block_text = getattr(block, "text", None)
+            if block_text is not None:
+                text_parts.append(block_text)
+            elif isinstance(block, dict) and "text" in block:
+                text_parts.append(block["text"])
+        tool_result = json.loads("\n".join(text_parts).strip())
 
-                text_parts = []
-                for block in getattr(result, "content", []):
-                    block_text = getattr(block, "text", None)
-                    if block_text is not None:
-                        text_parts.append(block_text)
-                    elif isinstance(block, dict) and "text" in block:
-                        text_parts.append(block["text"])
-                tool_result = json.loads("\n".join(text_parts).strip())
-
-                if not tool_result.get("valid", False):
-                    bad_smi = tool_result.get("smiles", smi)
-                    invalid_smiles_set.add(smi)
-                    if bad_smi not in invalid_smiles:
-                        invalid_smiles.append(bad_smi)
-                else:
-                    clean_result = {k: v for k, v in tool_result.items() if k != "valid"}
-                    computed_results.append(clean_result)
-                    turn_valid_smiles.append(tool_result["smiles"])
-                    turn_valid_tasks.append(task)
+        if not tool_result.get("valid", False):
+            bad_smi = tool_result.get("smiles", smi)
+            invalid_smiles_set.add(smi)
+            if bad_smi not in invalid_smiles:
+                invalid_smiles.append(bad_smi)
+        else:
+            clean_result = {k: v for k, v in tool_result.items() if k != "valid"}
+            computed_results.append(clean_result)
+            turn_valid_smiles.append(tool_result["smiles"])
+            turn_valid_tasks.append(task)
 
     return computed_results, invalid_smiles, turn_valid_smiles, turn_valid_tasks
-
-
-def execute_mcp_tool_calls(resolved_calls: list[tuple[str, str]]):
-    """Synchronous entry point for calling the RDKit MCP server from the main chat loop."""
-    if not resolved_calls:
-        return [], [], [], []
-    return asyncio.run(_run_mcp_tool_batch(resolved_calls))
 
 
 def format_deterministic_response(summary: dict) -> str:
@@ -399,8 +472,8 @@ def format_deterministic_response(summary: dict) -> str:
 
     if summary["unsupported_requests"]:
         lines.append(
-            f"I only answer the 8 core chemical property queries and my extra features: "
-            f"{SUPPORTED_TASKS_DESCRIPTION}"
+            "I only answer the 8 core chemical property queries and my extra features:\n"
+            f"{SUPPORTED_TASKS_LINES}"
         )
 
     if not lines:
@@ -464,7 +537,63 @@ if DEVICE == "cpu":
 else:
     dtype = torch.float16
 model = AutoModelForCausalLM.from_pretrained(MODEL_ID, dtype=dtype).to(DEVICE)
-print("Agent ready! (Using local RDKit MCP server)", flush=True)
+
+# ---------------------------------------------------------------------------
+# Speed-ups: system-prompt KV cache + Pass 1 output cache
+# ---------------------------------------------------------------------------
+# Both system prompts are long and identical every turn. Instead of making the
+# model re-read them on every generate() call, run each one through the model
+# ONCE here and keep its key/value cache. Each generate() call then gets a
+# fresh copy (generate appends to the cache, so the original must stay clean)
+# and only has to process the new user message.
+def build_prefix_cache(system_prompt: str):
+    prefix_text = tokenizer.apply_chat_template(
+        [{"role": "system", "content": system_prompt}], tokenize=False
+    )
+    prefix_ids = tokenizer(prefix_text, return_tensors="pt").input_ids.to(DEVICE)
+    with torch.inference_mode():
+        prefix_kv = model(
+            input_ids=prefix_ids, past_key_values=DynamicCache(), use_cache=True
+        ).past_key_values
+    return prefix_ids, prefix_kv
+
+
+def generate_with_prefix(inputs, prefix, **gen_kwargs):
+    """model.generate() that reuses a cached system prompt when the input starts with it."""
+    prefix_ids, prefix_kv = prefix
+    n = prefix_ids.shape[1]
+    ids = inputs.input_ids
+    if ids.shape[1] > n and torch.equal(ids[0, :n], prefix_ids[0]):
+        gen_kwargs["past_key_values"] = copy.deepcopy(prefix_kv)
+    # (if the prefix doesn't match for some reason, fall back to a normal generate)
+    with torch.inference_mode():
+        return model.generate(**inputs, **gen_kwargs)
+
+
+print("Caching system prompts...", flush=True)
+PARSER_PREFIX = build_prefix_cache(SYSTEM_PROMPT)
+RESPONSE_PREFIX = build_prefix_cache(RESPONSE_SYSTEM_PROMPT)
+
+# Sanity check that a real chat prompt starts with the cached prefix tokens
+_check_ids = tokenizer(
+    tokenizer.apply_chat_template(
+        [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": "x"}],
+        tokenize=False, add_generation_prompt=True, enable_thinking=False,
+    ),
+    return_tensors="pt",
+).input_ids
+if not torch.equal(_check_ids[0, :PARSER_PREFIX[0].shape[1]], PARSER_PREFIX[0][0].cpu()):
+    print("Warning: system-prompt cache won't be used (token prefix mismatch).", flush=True)
+
+# Pass 1 is deterministic (do_sample=False), so the same prompt + same memory
+# context always gives the same JSON. Remember it so repeats skip Pass 1.
+PASS1_CACHE: dict[tuple[str, str], str] = {}
+
+# Start the RDKit MCP server ONCE and keep it running for the whole session
+print("Starting local RDKit MCP server...", flush=True)
+mcp_client = RDKitMCPClient(Path(__file__).resolve().parent / "rdkit_mcp_server.py")
+atexit.register(mcp_client.close)
+print("Agent ready! (Using persistent local RDKit MCP server)", flush=True)
 
 # ---------------------------------------------------------------------------
 # Chat loop
@@ -520,9 +649,14 @@ while True:
     # -----------------------------------------------------------------------
     # `inference_mode` disables gradient tracking -> faster and uses less
     # memory since we're only doing a forward pass, not training.
-    with torch.inference_mode():
-        output = model.generate(
-            **inputs,
+    # Reuses the cached system prompt (see generate_with_prefix), and skips
+    # generation entirely if this exact prompt + memory was already parsed.
+    pass1_key = (prompt, memory.format_context_hint())
+    response = PASS1_CACHE.get(pass1_key)
+    if response is None:
+        output = generate_with_prefix(
+            inputs,
+            PARSER_PREFIX,
             max_new_tokens=256,
             do_sample=False,
             temperature=None,
@@ -538,17 +672,15 @@ while True:
     # Slicing from `inputs.input_ids.shape[1]:` skips the prompt so we only
     # inspect what the model actually wrote. `skip_special_tokens=True` strips
     # chat-template markers from the decoded string.
-    response = tokenizer.decode(
-        output[0, inputs.input_ids.shape[1]:], skip_special_tokens=True
-    ).strip()
+        response = tokenizer.decode(
+            output[0, inputs.input_ids.shape[1]:], skip_special_tokens=True
+        ).strip()
+        PASS1_CACHE[pass1_key] = response
 
     # -----------------------------------------------------------------------
     # Do your work to do the tool calls based on LLM response
     # -----------------------------------------------------------------------
 
-    # TODO 2: Based on the output of the LLM, make the appropriate tool
-    # calls to RDKit (via our local MCP server) and output the response
-    # in a user-friendly, tone-matched manner.
 
     # 1) Parse JSON output (with a single strict retry if needed)
     parsed = extract_json_object(response)
@@ -564,16 +696,16 @@ while True:
             retry_messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
         )
         retry_inputs = tokenizer(retry_text, return_tensors="pt").to(DEVICE)
-        with torch.inference_mode():
-            retry_output = model.generate(
-                **retry_inputs,
-                max_new_tokens=256,
-                do_sample=False,
-                temperature=None,
-                top_p=None,
-                top_k=None,
-                pad_token_id=tokenizer.eos_token_id,
-            )
+        retry_output = generate_with_prefix(
+            retry_inputs,
+            PARSER_PREFIX,
+            max_new_tokens=256,
+            do_sample=False,
+            temperature=None,
+            top_p=None,
+            top_k=None,
+            pad_token_id=tokenizer.eos_token_id,
+        )
         retry_response = tokenizer.decode(
             retry_output[0, retry_inputs.input_ids.shape[1]:], skip_special_tokens=True
         ).strip()
@@ -724,15 +856,15 @@ while True:
     )
     resp_inputs = tokenizer(resp_text, return_tensors="pt").to(DEVICE)
 
-    with torch.inference_mode():
-        resp_output = model.generate(
-            **resp_inputs,
-            max_new_tokens=320,
-            do_sample=True,
-            temperature=0.5,
-            top_p=0.9,
-            pad_token_id=tokenizer.eos_token_id,
-        )
+    resp_output = generate_with_prefix(
+        resp_inputs,
+        RESPONSE_PREFIX,
+        max_new_tokens=320,
+        do_sample=True,
+        temperature=0.5,
+        top_p=0.9,
+        pad_token_id=tokenizer.eos_token_id,
+    )
 
     tone_matched_reply = tokenizer.decode(
         resp_output[0, resp_inputs.input_ids.shape[1]:], skip_special_tokens=True

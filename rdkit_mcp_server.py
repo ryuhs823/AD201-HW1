@@ -1,6 +1,7 @@
 """Local MCP server exposing RDKit molecular property, extended descriptor, and Lipinski/drug-likeness tools."""
 
 import json
+from functools import cache
 from rdkit import Chem, RDLogger
 from rdkit.Chem import Crippen, Descriptors, Lipinski, QED, rdMolDescriptors
 
@@ -24,6 +25,7 @@ def _clean_smiles(smiles: str) -> str:
     return s.strip(" \t\r\n?!,;:\"'`")
 
 
+@cache
 def _parse_mol(smiles: str):
     cleaned = _clean_smiles(smiles)
     if not cleaned:
@@ -32,6 +34,7 @@ def _parse_mol(smiles: str):
     return mol, cleaned
 
 
+@cache
 def _invalid_response(smiles: str) -> str:
     return json.dumps({
         "valid": False,
