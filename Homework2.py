@@ -240,34 +240,90 @@ SUPPORTED_TASKS_LINES = "\n".join([
 # Explicit cues required before reusing a previous SMILES from memory
 MEMORY_REF_PATTERN = re.compile(
     r"\b("
-    r"it|its|that|this|them|those|same|previous|last|above|prior|both|"
+    r"it|its|that|this|their|them|those|same|previous|last|above|prior|both|"
     r"what about|how about|and the|and its|also|now"
     r")\b",
     re.IGNORECASE,
 )
 
+PLURAL_MEMORY_REF_PATTERN = re.compile(
+    r"\b(their|them|those|both|all|these)\b",
+    re.IGNORECASE,
+)
+
+SINGULAR_MEMORY_REF_PATTERN = re.compile(
+    r"\b(it|its|that|this|that one|this one|same molecule)\b",
+    re.IGNORECASE,
+)
+
 
 class ConversationMemory:
-    """Stores the last validated SMILES strings and tasks for follow-up turns."""
+    """Stores the last successful calculation context and pending clarification."""
 
     def __init__(self):
         self.last_smiles: list[str] = []
         self.last_tasks: list[str] = []
+        self.last_pairs: list[tuple[str, str]] = []
+        self.pending_clarification: dict | None = None
 
     def clear(self):
         self.last_smiles = []
         self.last_tasks = []
+        self.last_pairs = []
+        self.pending_clarification = None
 
     def update(self, valid_smiles: list[str], valid_tasks: list[str]):
-        if valid_smiles:
-            self.last_smiles = list(dict.fromkeys(valid_smiles))
-        if valid_tasks:
-            self.last_tasks = list(dict.fromkeys(valid_tasks))
+        valid_pairs = [
+            (smi, task)
+            for smi, task in zip(valid_smiles, valid_tasks)
+            if smi and task
+        ]
+        if valid_pairs:
+            self.last_pairs = list(dict.fromkeys(valid_pairs))
+            self.last_smiles = list(dict.fromkeys(smi for smi, _ in self.last_pairs))
+            self.last_tasks = list(dict.fromkeys(task for _, task in self.last_pairs))
+
+    def set_pending_smiles_clarification(self, tasks: list[str], candidates: list[str]):
+        self.pending_clarification = {
+            "type": "smiles",
+            "tasks": list(dict.fromkeys(tasks)),
+            "candidates": list(dict.fromkeys(candidates)),
+        }
+
+    def inherited_tasks(self) -> tuple[list[str], bool]:
+        """Return prior tasks only when doing so preserves molecule-property pairings."""
+        if not self.last_pairs:
+            return [], False
+        tasks_by_smiles: dict[str, list[str]] = {}
+        for smi, task in self.last_pairs:
+            tasks_by_smiles.setdefault(smi, [])
+            if task not in tasks_by_smiles[smi]:
+                tasks_by_smiles[smi].append(task)
+
+        task_sets = {tuple(tasks) for tasks in tasks_by_smiles.values()}
+        if len(task_sets) == 1:
+            return list(next(iter(task_sets))), False
+        return [], True
 
     def format_context_hint(self) -> str:
-        if not self.last_smiles and not self.last_tasks:
+        if not self.last_pairs and not self.pending_clarification:
             return "None (no previous valid turn in memory)."
-        return f"Previous SMILES: {self.last_smiles}; Previous tasks: {self.last_tasks}"
+        parts = []
+        if self.last_pairs:
+            parts.append(f"Previous successful molecule-property pairs: {self.last_pairs}")
+        if self.pending_clarification:
+            parts.append(f"Pending clarification: {self.pending_clarification}")
+        return "; ".join(parts)
+
+    def cache_context_key(self) -> tuple:
+        pending = None
+        if self.pending_clarification:
+            pending = (
+                self.pending_clarification.get("type"),
+                tuple(self.pending_clarification.get("tasks", [])),
+                tuple(self.pending_clarification.get("candidates", [])),
+            )
+        return (tuple(self.last_pairs), pending)
 
 
 @cache
@@ -314,6 +370,248 @@ def clean_smiles_candidate(smiles: str) -> str:
     s = smiles.strip(" \t\r\n?!,;:\"'`")
     s = s.rstrip(".")
     return s.strip(" \t\r\n?!,;:\"'`")
+
+
+def is_bare_smiles_prompt(prompt: str, smiles: str) -> bool:
+    return clean_smiles_candidate(prompt) == smiles
+
+
+def make_smiles_clarification_message(tasks: list[str], candidates: list[str]) -> str:
+    task_text = ", ".join(tasks)
+    candidate_text = ", ".join(candidates)
+    return (
+        f"Which molecule should I use for {task_text}? "
+        f"Please choose one of: {candidate_text}."
+    )
+
+
+def make_task_clarification_message(smiles: str, memory: ConversationMemory) -> str:
+    task_text = ", ".join(memory.last_tasks)
+    return (
+        f"Which property should I calculate for {smiles}? "
+        f"The previous successful context used different properties: {task_text}."
+    )
+
+
+def empty_summary() -> dict:
+    return {
+        "computed_results": [],
+        "invalid_smiles": [],
+        "missing_smiles": False,
+        "no_memory_context": False,
+        "unsupported_requests": [],
+        "clarification_request": None,
+    }
+
+
+def parsed_entries(parsed: dict) -> tuple[list[dict], list[str]]:
+    raw_queries = parsed.get("queries", [])
+    if not isinstance(raw_queries, list):
+        raw_queries = []
+    unsupported_requests = parsed.get("unsupported_requests", [])
+    if not isinstance(unsupported_requests, list):
+        unsupported_requests = []
+    return raw_queries, list(unsupported_requests)
+
+
+def normalize_entry(entry: dict, unsupported_requests: list[str]) -> dict | None:
+    if not isinstance(entry, dict):
+        return None
+
+    smiles = entry.get("smiles")
+    if isinstance(smiles, str):
+        smiles = clean_smiles_candidate(smiles) or None
+    else:
+        smiles = None
+
+    raw_tasks = entry.get("tasks", [])
+    if not isinstance(raw_tasks, list):
+        raw_tasks = []
+
+    tasks = []
+    for t in raw_tasks:
+        norm = normalize_task(t)
+        if norm:
+            tasks.append(norm)
+        elif isinstance(t, str) and t.strip():
+            unsupported_requests.append(t.strip())
+
+    return {
+        "smiles": smiles,
+        "tasks": list(dict.fromkeys(tasks)),
+        "use_memory_smiles": bool(entry.get("use_memory_smiles", False)),
+        "use_memory_tasks": bool(entry.get("use_memory_tasks", False)),
+    }
+
+
+def build_turn_summary(
+    prompt: str,
+    parsed: dict,
+    memory: ConversationMemory,
+    tool_executor= None,
+) -> dict:
+    """Resolve memory, run tool calls, and update conversation state for one turn."""
+    if tool_executor is None:
+        tool_executor = execute_mcp_tool_calls
+
+    parsed = copy.deepcopy(parsed)
+    raw_queries, unsupported_requests = parsed_entries(parsed)
+    normalized_entries = []
+    for entry in raw_queries:
+        normalized = normalize_entry(entry, unsupported_requests)
+        if normalized is not None:
+            normalized_entries.append(normalized)
+
+    has_explicit_complete_request = any(
+        entry["smiles"] and entry["tasks"] for entry in normalized_entries
+    )
+    pending_resolution = False
+    supersedes_pending = bool(memory.pending_clarification and has_explicit_complete_request)
+
+    if memory.pending_clarification and not has_explicit_complete_request:
+        pending = memory.pending_clarification
+        if pending.get("type") == "smiles":
+            candidates = list(pending.get("candidates", []))
+            bare_matches = [smi for smi in candidates if is_bare_smiles_prompt(prompt, smi)]
+            if len(bare_matches) == 1:
+                normalized_entries = [{
+                    "smiles": bare_matches[0],
+                    "tasks": list(pending.get("tasks", [])),
+                    "use_memory_smiles": False,
+                    "use_memory_tasks": False,
+                }]
+                unsupported_requests = []
+                pending_resolution = True
+            else:
+                summary = empty_summary()
+                summary["unsupported_requests"] = unsupported_requests
+                summary["clarification_request"] = make_smiles_clarification_message(
+                    list(pending.get("tasks", [])), candidates
+                )
+                return summary
+
+    resolved_calls: list[tuple[str, str]] = []
+    missing_smiles = False
+    no_memory_context = False
+    clarification_request = None
+    has_memory_cue = bool(MEMORY_REF_PATTERN.search(prompt))
+    has_plural_ref = bool(PLURAL_MEMORY_REF_PATTERN.search(prompt))
+    has_singular_ref = bool(SINGULAR_MEMORY_REF_PATTERN.search(prompt))
+
+    for entry in normalized_entries:
+        smiles = entry["smiles"]
+        tasks = list(entry["tasks"])
+        use_mem_smiles = entry["use_memory_smiles"]
+        use_mem_tasks = entry["use_memory_tasks"]
+
+        # Guard 1: Prevent silent name-to-SMILES conversion (e.g., "aspirin" -> SMILES)
+        if smiles is not None and smiles not in prompt:
+            if use_mem_smiles and has_memory_cue and smiles in memory.last_smiles:
+                smiles = None
+            else:
+                missing_smiles = True
+                continue
+
+        # Guard 2: Never replay both SMILES and tasks from memory on empty/gibberish input
+        if not smiles and not tasks:
+            unsupported_requests.append("unrecognized or incomplete request")
+            continue
+
+        # Support bare SMILES follow-up only when previous task inheritance is unambiguous.
+        if (
+            smiles
+            and not tasks
+            and not use_mem_tasks
+            and memory.last_pairs
+            and not unsupported_requests
+            and is_bare_smiles_prompt(prompt, smiles)
+        ):
+            use_mem_tasks = True
+
+        if not tasks and use_mem_tasks:
+            tasks, ambiguous_tasks = memory.inherited_tasks()
+            if ambiguous_tasks:
+                clarification_request = make_task_clarification_message(smiles, memory)
+                break
+            if not tasks:
+                no_memory_context = True
+                continue
+
+        target_smiles_list: list[str] = []
+        if smiles:
+            target_smiles_list = [smiles]
+        elif tasks and (use_mem_smiles or has_memory_cue):
+            if not memory.last_smiles:
+                missing_smiles = True
+                continue
+            if has_plural_ref:
+                target_smiles_list = list(memory.last_smiles)
+            elif has_singular_ref and len(memory.last_smiles) > 1:
+                memory.set_pending_smiles_clarification(tasks, memory.last_smiles)
+                clarification_request = make_smiles_clarification_message(tasks, memory.last_smiles)
+                break
+            elif len(memory.last_smiles) == 1:
+                target_smiles_list = [memory.last_smiles[0]]
+            else:
+                memory.set_pending_smiles_clarification(tasks, memory.last_smiles)
+                clarification_request = make_smiles_clarification_message(tasks, memory.last_smiles)
+                break
+        else:
+            if tasks:
+                missing_smiles = True
+            continue
+
+        if not tasks:
+            unsupported_requests.append("unspecified task")
+            continue
+
+        for smi in target_smiles_list:
+            for task in tasks:
+                pair = (smi, task)
+                if pair not in resolved_calls:
+                    resolved_calls.append(pair)
+
+    computed_results, invalid_smiles, turn_valid_smiles, turn_valid_tasks = tool_executor(
+        resolved_calls
+    )
+    if computed_results:
+        memory.update(turn_valid_smiles, turn_valid_tasks)
+        if pending_resolution or supersedes_pending:
+            memory.pending_clarification = None
+
+    if clarification_request:
+        summary = empty_summary()
+        summary.update({
+            "computed_results": computed_results,
+            "invalid_smiles": invalid_smiles,
+            "missing_smiles": missing_smiles,
+            "no_memory_context": no_memory_context,
+            "unsupported_requests": unsupported_requests,
+            "clarification_request": clarification_request,
+        })
+        return summary
+
+    if (
+        not computed_results
+        and not invalid_smiles
+        and not missing_smiles
+        and not no_memory_context
+        and not unsupported_requests
+    ):
+        unsupported_requests.append("unrecognized or out-of-scope request")
+
+    summary = empty_summary()
+    summary.update({
+        "computed_results": computed_results,
+        "invalid_smiles": invalid_smiles,
+        "missing_smiles": missing_smiles,
+        "no_memory_context": no_memory_context,
+        "unsupported_requests": unsupported_requests,
+    })
+    return summary
+
+
+mcp_client = None
 
 
 class RDKitMCPClient:
@@ -388,6 +686,8 @@ def execute_mcp_tool_calls(resolved_calls: list[tuple[str, str]]):
     """Run this turn's RDKit tool calls on the persistent MCP server session."""
     if not resolved_calls:
         return [], [], [], []
+    if mcp_client is None:
+        raise RuntimeError("RDKit MCP client has not been initialized.")
 
     computed_results = []
     invalid_smiles = []
@@ -476,6 +776,10 @@ def format_deterministic_response(summary: dict) -> str:
             f"{SUPPORTED_TASKS_LINES}"
         )
 
+    if summary.get("clarification_request"):
+        lines.append(summary["clarification_request"])
+        return "\n".join(lines)
+
     if not lines:
         lines.append(
             f"I only answer the 8 core chemical property queries and my extra features: "
@@ -488,6 +792,9 @@ def format_deterministic_response(summary: dict) -> str:
 def verify_response_integrity(reply: str, summary: dict) -> bool:
     """Verify Pass 2 kept every computed SMILES and numeric result intact."""
     if not reply or len(reply.strip()) < 5:
+        return False
+
+    if summary.get("clarification_request"):
         return False
 
     lower_reply = reply.lower()
@@ -520,30 +827,11 @@ def verify_response_integrity(reply: str, summary: dict) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Load the tokenizer and model
-# ---------------------------------------------------------------------------
-# Tokenizer: converts text <-> token IDs the model understands.
-print(f"Loading {MODEL_ID} on {DEVICE}...", flush=True)
-tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
-
-# Model: downloads the weights (first run only) and moves them onto `DEVICE`.
-# Pick a precision that works on the current hardware:
-#   - MPS (Apple Silicon): float16 (bfloat16 is not supported on MPS)
-#   - CUDA (NVIDIA GPU):   float16 (works on all CUDA GPUs; saves memory)
-#   - CPU (Windows/Linux/Mac without a GPU): float32 (half precision is
-#     often slow or unsupported for many ops on CPU)
-if DEVICE == "cpu":
-    dtype = torch.float32
-else:
-    dtype = torch.float16
-model = AutoModelForCausalLM.from_pretrained(MODEL_ID, dtype=dtype).to(DEVICE)
-
-# ---------------------------------------------------------------------------
 # Speed-ups: system-prompt KV cache + Pass 1 output cache
 # ---------------------------------------------------------------------------
 # Both system prompts are long and identical every turn. Instead of making the
 # model re-read them on every generate() call, run each one through the model
-# ONCE here and keep its key/value cache. Each generate() call then gets a
+# ONCE in main() and keep its key/value cache. Each generate() call then gets a
 # fresh copy (generate appends to the cache, so the original must stay clean)
 # and only has to process the new user message.
 def build_prefix_cache(system_prompt: str):
@@ -570,309 +858,207 @@ def generate_with_prefix(inputs, prefix, **gen_kwargs):
         return model.generate(**inputs, **gen_kwargs)
 
 
-print("Caching system prompts...", flush=True)
-PARSER_PREFIX = build_prefix_cache(SYSTEM_PROMPT)
-RESPONSE_PREFIX = build_prefix_cache(RESPONSE_SYSTEM_PROMPT)
-
-# Sanity check that a real chat prompt starts with the cached prefix tokens
-_check_ids = tokenizer(
-    tokenizer.apply_chat_template(
-        [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": "x"}],
-        tokenize=False, add_generation_prompt=True, enable_thinking=False,
-    ),
-    return_tensors="pt",
-).input_ids
-if not torch.equal(_check_ids[0, :PARSER_PREFIX[0].shape[1]], PARSER_PREFIX[0][0].cpu()):
-    print("Warning: system-prompt cache won't be used (token prefix mismatch).", flush=True)
-
-# Pass 1 is deterministic (do_sample=False), so the same prompt + same memory
-# context always gives the same JSON. Remember it so repeats skip Pass 1.
-PASS1_CACHE: dict[tuple[str, str], str] = {}
-
-# Start the RDKit MCP server ONCE and keep it running for the whole session
-print("Starting local RDKit MCP server...", flush=True)
-mcp_client = RDKitMCPClient(Path(__file__).resolve().parent / "rdkit_mcp_server.py")
-atexit.register(mcp_client.close)
-print("Agent ready! (Using persistent local RDKit MCP server)", flush=True)
-
-# ---------------------------------------------------------------------------
-# Chat loop
-# ---------------------------------------------------------------------------
-# Keep asking the user for prompts until they type "quit" or "exit"
-# (or press Ctrl+C). Conversational memory tracks the last valid SMILES
-# strings and tasks for follow-up queries (type 'reset' to clear memory).
-memory = ConversationMemory()
-
-while True:
-    try:
-        prompt = input("\nPrompt (type 'quit' to exit): ")
-    except (EOFError, KeyboardInterrupt):
-        print()
-        break
-
-    if not prompt.strip():
-        continue
-    if prompt.strip().lower() in {"quit", "exit"}:
-        break
-    if prompt.strip().lower() in {"reset", "clear", "clear memory", "forget"}:
-        memory.clear()
-        print("\nAgent: Conversation memory cleared. Send a valid SMILES string and question whenever you're ready!", flush=True)
-        continue
+def main():
+    global tokenizer, model, mcp_client
 
     # -----------------------------------------------------------------------
-    # Prepare the prompt for the model
+    # Load the tokenizer and model
     # -----------------------------------------------------------------------
-    # 1) Build the chat as a list of role/content dicts. The system message
-    #    comes first so the model reads it before the user's question.
-    parser_user_message = (
-        f"Conversation memory context: {memory.format_context_hint()}\n"
-        f"User prompt: {prompt}"
-    )
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": parser_user_message},
-    ]
+    # Tokenizer: converts text <-> token IDs the model understands.
+    print(f"Loading {MODEL_ID} on {DEVICE}...", flush=True)
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
 
-    # 2) Wrap the messages in the model's chat template (adds the special
-    #    role/turn tokens Qwen expects). `add_generation_prompt=True` appends
-    #    the marker that tells the model "your turn to reply."
-    text = tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
-    )
+    # Model: downloads the weights (first run only) and moves them onto `DEVICE`.
+    # Pick a precision that works on the current hardware:
+    #   - MPS (Apple Silicon): float16 (bfloat16 is not supported on MPS)
+    #   - CUDA (NVIDIA GPU):   float16 (works on all CUDA GPUs; saves memory)
+    #   - CPU (Windows/Linux/Mac without a GPU): float32 (half precision is
+    #     often slow or unsupported for many ops on CPU)
+    if DEVICE == "cpu":
+        dtype = torch.float32
+    else:
+        dtype = torch.float16
+    model = AutoModelForCausalLM.from_pretrained(MODEL_ID, dtype=dtype).to(DEVICE)
 
-    # 3) Turn the formatted text into tensors of token IDs, and move them
-    #    onto the same device as the model.
-    inputs = tokenizer(text, return_tensors="pt").to(DEVICE)
+    print("Caching system prompts...", flush=True)
+    parser_prefix = build_prefix_cache(SYSTEM_PROMPT)
+    response_prefix = build_prefix_cache(RESPONSE_SYSTEM_PROMPT)
+
+    # Sanity check that a real chat prompt starts with the cached prefix tokens
+    check_ids = tokenizer(
+        tokenizer.apply_chat_template(
+            [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": "x"}],
+            tokenize=False, add_generation_prompt=True, enable_thinking=False,
+        ),
+        return_tensors="pt",
+    ).input_ids
+    if not torch.equal(check_ids[0, :parser_prefix[0].shape[1]], parser_prefix[0][0].cpu()):
+        print("Warning: system-prompt cache won't be used (token prefix mismatch).", flush=True)
+
+    # Pass 1 is deterministic (do_sample=False), so the same prompt + same memory
+    # context always gives the same JSON. Remember it so repeats skip Pass 1.
+    pass1_cache: dict[tuple[str, tuple], str] = {}
+
+    # Start the RDKit MCP server ONCE and keep it running for the whole session
+    print("Starting local RDKit MCP server...", flush=True)
+    mcp_client = RDKitMCPClient(Path(__file__).resolve().parent / "rdkit_mcp_server.py")
+    atexit.register(mcp_client.close)
+    print("Agent ready! (Using persistent local RDKit MCP server)", flush=True)
 
     # -----------------------------------------------------------------------
-    # Generate a response (Pass 1: Deterministic JSON intent extraction)
+    # Chat loop
     # -----------------------------------------------------------------------
-    # `inference_mode` disables gradient tracking -> faster and uses less
-    # memory since we're only doing a forward pass, not training.
-    # Reuses the cached system prompt (see generate_with_prefix), and skips
-    # generation entirely if this exact prompt + memory was already parsed.
-    pass1_key = (prompt, memory.format_context_hint())
-    response = PASS1_CACHE.get(pass1_key)
-    if response is None:
-        output = generate_with_prefix(
-            inputs,
-            PARSER_PREFIX,
-            max_new_tokens=256,
-            do_sample=False,
-            temperature=None,
-            top_p=None,
-            top_k=None,
-            pad_token_id=tokenizer.eos_token_id,
+    # Keep asking the user for prompts until they type "quit" or "exit"
+    # (or press Ctrl+C). Conversational memory tracks the last valid SMILES
+    # strings and tasks for follow-up queries (type 'reset' to clear memory).
+    memory = ConversationMemory()
+
+    while True:
+        try:
+            prompt = input("\nPrompt (type 'quit' to exit): ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+
+        if not prompt.strip():
+            continue
+        if prompt.strip().lower() in {"quit", "exit"}:
+            break
+        if prompt.strip().lower() in {"reset", "clear", "clear memory", "forget"}:
+            memory.clear()
+            print("\nAgent: Conversation memory cleared. Send a valid SMILES string and question whenever you're ready!", flush=True)
+            continue
+
+        # -------------------------------------------------------------------
+        # Prepare the prompt for the model
+        # -------------------------------------------------------------------
+        parser_user_message = (
+            f"Conversation memory context: {memory.format_context_hint()}\n"
+            f"User prompt: {prompt}"
         )
-
-    # -----------------------------------------------------------------------
-    # Decode just the newly generated text
-    # -----------------------------------------------------------------------
-    # `output` contains the prompt tokens followed by the generated tokens.
-    # Slicing from `inputs.input_ids.shape[1]:` skips the prompt so we only
-    # inspect what the model actually wrote. `skip_special_tokens=True` strips
-    # chat-template markers from the decoded string.
-        response = tokenizer.decode(
-            output[0, inputs.input_ids.shape[1]:], skip_special_tokens=True
-        ).strip()
-        PASS1_CACHE[pass1_key] = response
-
-    # -----------------------------------------------------------------------
-    # Do your work to do the tool calls based on LLM response
-    # -----------------------------------------------------------------------
-
-
-    # 1) Parse JSON output (with a single strict retry if needed)
-    parsed = extract_json_object(response)
-    if parsed is None:
-        retry_messages = messages + [
-            {"role": "assistant", "content": response},
-            {
-                "role": "user",
-                "content": "Return ONLY a valid JSON object matching the schema. No extra text.",
-            },
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": parser_user_message},
         ]
-        retry_text = tokenizer.apply_chat_template(
-            retry_messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
+
+        text = tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
         )
-        retry_inputs = tokenizer(retry_text, return_tensors="pt").to(DEVICE)
-        retry_output = generate_with_prefix(
-            retry_inputs,
-            PARSER_PREFIX,
-            max_new_tokens=256,
-            do_sample=False,
-            temperature=None,
-            top_p=None,
-            top_k=None,
-            pad_token_id=tokenizer.eos_token_id,
-        )
-        retry_response = tokenizer.decode(
-            retry_output[0, retry_inputs.input_ids.shape[1]:], skip_special_tokens=True
-        ).strip()
-        parsed = extract_json_object(retry_response)
+        inputs = tokenizer(text, return_tensors="pt").to(DEVICE)
 
-    if parsed is None:
-        print(
-            "\nAgent: I couldn't interpret that request. I only answer the 8 core chemical property "
-            f"queries and my extra features: {SUPPORTED_TASKS_DESCRIPTION} "
-            "Please include a valid SMILES string.",
-            flush=True,
-        )
-        continue
+        # -------------------------------------------------------------------
+        # Generate a response (Pass 1: Deterministic JSON intent extraction)
+        # -------------------------------------------------------------------
+        # Reuses the cached system prompt (see generate_with_prefix), and skips
+        # generation entirely if this exact prompt + active/pending memory was already parsed.
+        pass1_key = (prompt, memory.cache_context_key())
+        response = pass1_cache.get(pass1_key)
+        if response is None:
+            output = generate_with_prefix(
+                inputs,
+                parser_prefix,
+                max_new_tokens=256,
+                do_sample=False,
+                temperature=None,
+                top_p=None,
+                top_k=None,
+                pad_token_id=tokenizer.eos_token_id,
+            )
+            response = tokenizer.decode(
+                output[0, inputs.input_ids.shape[1]:], skip_special_tokens=True
+            ).strip()
+            pass1_cache[pass1_key] = response
 
-    raw_queries = parsed.get("queries", [])
-    if not isinstance(raw_queries, list):
-        raw_queries = []
-    unsupported_requests = parsed.get("unsupported_requests", [])
-    if not isinstance(unsupported_requests, list):
-        unsupported_requests = []
+        # -------------------------------------------------------------------
+        # Do your work to do the tool calls based on LLM response
+        # -------------------------------------------------------------------
+        parsed = extract_json_object(response)
+        if parsed is not None:
+            parsed = copy.deepcopy(parsed)
+        if parsed is None:
+            retry_messages = messages + [
+                {"role": "assistant", "content": response},
+                {
+                    "role": "user",
+                    "content": "Return ONLY a valid JSON object matching the schema. No extra text.",
+                },
+            ]
+            retry_text = tokenizer.apply_chat_template(
+                retry_messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
+            )
+            retry_inputs = tokenizer(retry_text, return_tensors="pt").to(DEVICE)
+            retry_output = generate_with_prefix(
+                retry_inputs,
+                parser_prefix,
+                max_new_tokens=256,
+                do_sample=False,
+                temperature=None,
+                top_p=None,
+                top_k=None,
+                pad_token_id=tokenizer.eos_token_id,
+            )
+            retry_response = tokenizer.decode(
+                retry_output[0, retry_inputs.input_ids.shape[1]:], skip_special_tokens=True
+            ).strip()
+            parsed = extract_json_object(retry_response)
+            if parsed is not None:
+                parsed = copy.deepcopy(parsed)
 
-    # 2) Resolve queries and conversational memory with safety guards
-    resolved_calls: list[tuple[str, str]] = []
-    missing_smiles = False
-    no_memory_context = False
-    has_memory_cue = bool(MEMORY_REF_PATTERN.search(prompt))
-
-    for entry in raw_queries:
-        if not isinstance(entry, dict):
+        if parsed is None:
+            print(
+                "\nAgent: I couldn't interpret that request. I only answer the 8 core chemical property "
+                f"queries and my extra features: {SUPPORTED_TASKS_DESCRIPTION} "
+                "Please include a valid SMILES string.",
+                flush=True,
+            )
             continue
 
-        smiles = entry.get("smiles")
-        if isinstance(smiles, str):
-            smiles = clean_smiles_candidate(smiles) or None
+        summary = build_turn_summary(prompt, parsed, memory)
+
+        # -------------------------------------------------------------------
+        # Pass 2: Generate a tone-matched response and verify numeric integrity
+        # -------------------------------------------------------------------
+        fallback_text = format_deterministic_response(summary)
+
+        if summary.get("clarification_request"):
+            final_reply = fallback_text
         else:
-            smiles = None
+            response_messages = [
+                {"role": "system", "content": RESPONSE_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Original user prompt: {prompt}\n\n"
+                        f"Verified RDKit tool results:\n{json.dumps(summary, indent=2)}"
+                    ),
+                },
+            ]
+            resp_text = tokenizer.apply_chat_template(
+                response_messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
+            )
+            resp_inputs = tokenizer(resp_text, return_tensors="pt").to(DEVICE)
 
-        raw_tasks = entry.get("tasks", [])
-        if not isinstance(raw_tasks, list):
-            raw_tasks = []
+            resp_output = generate_with_prefix(
+                resp_inputs,
+                response_prefix,
+                max_new_tokens=320,
+                do_sample=True,
+                temperature=0.5,
+                top_p=0.9,
+                pad_token_id=tokenizer.eos_token_id,
+            )
 
-        tasks = []
-        for t in raw_tasks:
-            norm = normalize_task(t)
-            if norm:
-                tasks.append(norm)
-            elif isinstance(t, str) and t.strip():
-                unsupported_requests.append(t.strip())
+            tone_matched_reply = tokenizer.decode(
+                resp_output[0, resp_inputs.input_ids.shape[1]:], skip_special_tokens=True
+            ).strip()
 
-        use_mem_smiles = bool(entry.get("use_memory_smiles", False))
-        use_mem_tasks = bool(entry.get("use_memory_tasks", False))
+            final_reply = (
+                tone_matched_reply
+                if verify_response_integrity(tone_matched_reply, summary)
+                else fallback_text
+            )
+        print(f"\nAgent: {final_reply}", flush=True)
 
-        # Guard 1: Prevent silent name-to-SMILES conversion (e.g., "aspirin" -> SMILES)
-        if smiles is not None and smiles not in prompt:
-            if use_mem_smiles and has_memory_cue and smiles in memory.last_smiles:
-                smiles = None
-            else:
-                missing_smiles = True
-                continue
 
-        # Guard 2: Never replay both SMILES and tasks from memory on empty/gibberish input
-        if not smiles and not tasks:
-            unsupported_requests.append("unrecognized or incomplete request")
-            continue
-
-        # Support bare SMILES follow-up when memory has prior tasks (e.g., "CCO?")
-        if (
-            smiles
-            and not tasks
-            and not use_mem_tasks
-            and memory.last_tasks
-            and not unsupported_requests
-            and prompt.strip().strip("?!.,\"'` ") == smiles
-        ):
-            use_mem_tasks = True
-
-        # Resolve tasks from memory if flagged
-        if not tasks and use_mem_tasks:
-            if memory.last_tasks:
-                tasks = list(memory.last_tasks)
-            else:
-                no_memory_context = True
-                continue
-
-        # Resolve SMILES from memory ONLY if explicitly flagged AND prompt has a referential cue
-        target_smiles_list: list[str] = []
-        if smiles:
-            target_smiles_list = [smiles]
-        elif use_mem_smiles and has_memory_cue:
-            if memory.last_smiles:
-                target_smiles_list = list(memory.last_smiles)
-            else:
-                missing_smiles = True
-                continue
-        else:
-            if tasks:
-                missing_smiles = True
-            continue
-
-        if not tasks:
-            unsupported_requests.append("unspecified task")
-            continue
-
-        for smi in target_smiles_list:
-            for task in tasks:
-                pair = (smi, task)
-                if pair not in resolved_calls:
-                    resolved_calls.append(pair)
-
-    # 3) Execute validated RDKit tool calls via the local MCP server
-    computed_results, invalid_smiles, turn_valid_smiles, turn_valid_tasks = (
-        execute_mcp_tool_calls(resolved_calls)
-    )
-    memory.update(turn_valid_smiles, turn_valid_tasks)
-
-    if (
-        not computed_results
-        and not invalid_smiles
-        and not missing_smiles
-        and not no_memory_context
-        and not unsupported_requests
-    ):
-        unsupported_requests.append("unrecognized or out-of-scope request")
-
-    summary = {
-        "computed_results": computed_results,
-        "invalid_smiles": invalid_smiles,
-        "missing_smiles": missing_smiles,
-        "no_memory_context": no_memory_context,
-        "unsupported_requests": unsupported_requests,
-    }
-
-    # 4) Pass 2: Generate a tone-matched response and verify numeric integrity
-    fallback_text = format_deterministic_response(summary)
-
-    response_messages = [
-        {"role": "system", "content": RESPONSE_SYSTEM_PROMPT},
-        {
-            "role": "user",
-            "content": (
-                f"Original user prompt: {prompt}\n\n"
-                f"Verified RDKit tool results:\n{json.dumps(summary, indent=2)}"
-            ),
-        },
-    ]
-    resp_text = tokenizer.apply_chat_template(
-        response_messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
-    )
-    resp_inputs = tokenizer(resp_text, return_tensors="pt").to(DEVICE)
-
-    resp_output = generate_with_prefix(
-        resp_inputs,
-        RESPONSE_PREFIX,
-        max_new_tokens=320,
-        do_sample=True,
-        temperature=0.5,
-        top_p=0.9,
-        pad_token_id=tokenizer.eos_token_id,
-    )
-
-    tone_matched_reply = tokenizer.decode(
-        resp_output[0, resp_inputs.input_ids.shape[1]:], skip_special_tokens=True
-    ).strip()
-
-    final_reply = (
-        tone_matched_reply
-        if verify_response_integrity(tone_matched_reply, summary)
-        else fallback_text
-    )
-    print(f"\nAgent: {final_reply}", flush=True)
+if __name__ == "__main__":
+    main()
