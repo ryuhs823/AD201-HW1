@@ -38,3 +38,6 @@ Python parses the generated JSON, retries once if parsing fails, normalizes task
 - What are the heavy atom count and Fsp3 of CCO and c1ccccc1?.
 The latter should return heavy-atom counts of 3 and 6, and Fsp3 values of 1.0 and 0.0, respectively. The screening report is intended to summarize molecular characteristics, not establish safety, efficacy, or oral bioavailability.
 
+**Reflection on Generative AI Use**
+
+We used generative AI as a development and learning aid to explore system prompt design, identify boundary cases, structure JSON parsing and validation, and develop modular tool-routing functions. It also assisted in generating test scenarios and understanding potential failure modes, including malformed model outputs, incorrect SMILES extraction, and ambiguous conversational references. This process reinforced the importance of combining the flexibility of language models with deterministic computational tools and explicit validation rather than relying on generated responses alone for scientific accuracy.
